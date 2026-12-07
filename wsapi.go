@@ -36,6 +36,9 @@ var ErrWSNotFound = errors.New("no websocket connection exists")
 // more than the total shard count
 var ErrWSShardBounds = errors.New("ShardID must be less than ShardCount")
 
+// handshakeTimeout is how long Open waits for the gateway's replies.
+const handshakeTimeout = 30 * time.Second
+
 type resumePacket struct {
 	Op   int `json:"op"`
 	Data struct {
@@ -109,13 +112,19 @@ func (s *Session) Open() error {
 		}
 	}()
 
+	// Open holds the session lock, so a gateway that goes quiet during the
+	// handshake must not block it forever.
+	if err = s.wsConn.SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		return err
+	}
+
 	// The first response from Discord should be an Op 10 (Hello) Packet.
 	// When processed by onEvent the heartbeat goroutine will be started.
 	mt, m, err := s.wsConn.ReadMessage()
 	if err != nil {
 		return err
 	}
-	e, err := s.onEvent(mt, m)
+	e, err := s.onEvent(mt, m, true)
 	if err != nil {
 		return err
 	}
@@ -181,7 +190,7 @@ func (s *Session) Open() error {
 	if err != nil {
 		return err
 	}
-	e, err = s.onEvent(mt, m)
+	e, err = s.onEvent(mt, m, true)
 	if err != nil {
 		return err
 	}
@@ -193,6 +202,11 @@ func (s *Session) Open() error {
 
 	s.log(LogInformational, "We are now connected to Discord, emitting connect event")
 	s.handleEvent(connectEventType, &Connect{})
+
+	// The handshake is over; listen reads without a deadline.
+	if err = s.wsConn.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
 
 	// A VoiceConnections map is a hard requirement for Voice.
 	// XXX: can this be moved to when opening a voice connection?
@@ -256,7 +270,7 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 			return
 
 		default:
-			s.onEvent(messageType, message)
+			s.onEvent(messageType, message, false)
 
 		}
 	}
@@ -563,7 +577,11 @@ func (s *Session) requestGuildMembers(data requestGuildMembersData) (err error) 
 //
 // If you use the AddHandler() function to register a handler for the
 // "OnEvent" event then all events will be passed to that handler.
-func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
+//
+// handshake is true when Open is the caller. The session is then locked, so
+// closing or reconnecting here would deadlock: return an error instead, and let
+// Open close the connection and its caller try again.
+func (s *Session) onEvent(messageType int, message []byte, handshake bool) (*Event, error) {
 
 	var err error
 	var reader io.Reader
@@ -616,6 +634,9 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Reconnect
 	// Must immediately disconnect from gateway and reconnect to new gateway.
 	if e.Operation == 7 {
+		if handshake {
+			return e, errors.New("gateway asked to reconnect during the handshake")
+		}
 		s.log(LogInformational, "Closing and reconnecting in response to Op7")
 		s.CloseWithCode(websocket.CloseServiceRestart)
 		s.reconnect()
@@ -626,7 +647,9 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Must respond with a Identify packet.
 	if e.Operation == 9 {
 		s.log(LogInformational, "Closing and reconnecting in response to Op9")
-		s.CloseWithCode(websocket.CloseServiceRestart)
+		if !handshake {
+			s.CloseWithCode(websocket.CloseServiceRestart)
+		}
 
 		var resumable bool
 		if err := json.Unmarshal(e.RawData, &resumable); err != nil {
@@ -641,6 +664,9 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 			atomic.StoreInt64(s.sequence, 0)
 		}
 
+		if handshake {
+			return e, errors.New("invalid session during the handshake")
+		}
 		s.reconnect()
 		return e, nil
 	}
